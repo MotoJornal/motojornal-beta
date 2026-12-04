@@ -3,7 +3,6 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - '.github/workflows/build-apk.yml'
       - 'MotoJornal_Codigo_Fonte.zip'
 permissions:
   contents: read
@@ -12,13 +11,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: '22'
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
@@ -46,16 +45,74 @@ jobs:
           test -f motojornal_app/package.json
           test -f motojornal_app/www/index.html
           test -f motojornal_app/www/icon-512.png
+          python3 -c 'import json; assert json.load(open("motojornal_app/package.json"))["version"]=="0.2.0", "Carrega o ZIP da Beta 0.2."'
       - name: Instalar dependencias
         working-directory: motojornal_app
         run: |
           npm install --no-audit --no-fund
           npm ls @capacitor/core @capacitor/android @capacitor/cli
+      - name: Preparar Firebase opcional
+        working-directory: motojornal_app
+        env:
+          MJ_FIREBASE_CONFIG_B64: ${{ secrets.MJ_FIREBASE_CONFIG_B64 }}
+        shell: bash
+        run: |
+          if [[ -n "$MJ_FIREBASE_CONFIG_B64" ]]; then
+            printf '%s' "$MJ_FIREBASE_CONFIG_B64" | base64 --decode > "$RUNNER_TEMP/mj-google-services.json"
+            python3 - "$RUNNER_TEMP/mj-google-services.json" <<'PY'
+          import json,sys
+          j=json.load(open(sys.argv[1]))
+          assert any(c.get('client_info',{}).get('android_client_info',{}).get('package_name')=='pt.motojornal.app' for c in j.get('client',[])), 'Identificador Firebase incompatível.'
+          PY
+            npm install --no-audit --no-fund '@capacitor-firebase/messaging@^7.0.0'
+            printf 'window.MJ_CONFIG={firebase:true};\n' > www/runtime-config.js
+          else
+            echo 'Firebase não configurado: apenas preferências locais.'
+          fi
       - name: Criar projeto Android
         working-directory: motojornal_app
         run: |
           npx --no-install cap add android
+          if [[ -f "$RUNNER_TEMP/mj-google-services.json" ]]; then
+            cp "$RUNNER_TEMP/mj-google-services.json" android/app/google-services.json
+          fi
           npx --no-install cap sync android
+      - name: Configurar versao e assinatura beta
+        working-directory: motojornal_app
+        env:
+          MJ_BETA_KEYSTORE_B64: ${{ secrets.MJ_BETA_KEYSTORE_B64 }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re,xml.etree.ElementTree as ET,os
+          p=Path('android/app/build.gradle')
+          s=p.read_text()
+          s,n=re.subn(r'(?m)^([ \t]*versionCode\s+)[0-9]+',r'\g<1>2',s,count=1)
+          assert n==1, 'Não foi encontrado versionCode'
+          s,n=re.subn(r'(?m)^([ \t]*versionName\s+)["\'][^"\']+["\']',r'\g<1>"0.2.0"',s,count=1)
+          assert n==1, 'Não foi encontrado versionName'
+          p.write_text(s)
+          if Path('android/app/google-services.json').exists():
+              manifest=Path('android/app/src/main/AndroidManifest.xml')
+              ns='http://schemas.android.com/apk/res/android'
+              ET.register_namespace('android',ns)
+              tree=ET.parse(manifest); root=tree.getroot(); app=root.find('application')
+              for name,value in [('firebase_messaging_auto_init_enabled','false'),('firebase_analytics_collection_enabled','false')]:
+                  existing=next((x for x in app.findall('meta-data') if x.get('{'+ns+'}name')==name),None)
+                  if existing is None: existing=ET.SubElement(app,'meta-data')
+                  existing.set('{'+ns+'}name',name);existing.set('{'+ns+'}value',value)
+              tree.write(manifest,encoding='utf-8',xml_declaration=True)
+          PY
+          if [[ -n "$MJ_BETA_KEYSTORE_B64" ]]; then
+            mkdir -p "$HOME/.android"
+            umask 077
+            printf '%s' "$MJ_BETA_KEYSTORE_B64" | base64 --decode > "$HOME/.android/debug.keystore"
+            keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey >/dev/null
+            echo 'Chave beta fixa configurada.'
+          else
+            echo '::warning::Sem chave beta fixa. Pode ser necessário desinstalar a versão anterior.'
+          fi
       - name: Aplicar icone MotoJornal
         working-directory: motojornal_app
         shell: bash
@@ -86,10 +143,10 @@ jobs:
       - name: Verificar assinatura e preparar entrega
         run: |
           mkdir -p entrega
-          cp motojornal_app/android/app/build/outputs/apk/debug/app-debug.apk entrega/MotoJornal_Beta_0.1.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose entrega/MotoJornal_Beta_0.1.apk
-          sha256sum entrega/MotoJornal_Beta_0.1.apk > entrega/SHA256.txt
-      - uses: actions/upload-artifact@v4
+          cp motojornal_app/android/app/build/outputs/apk/debug/app-debug.apk entrega/MotoJornal_Beta_0.2.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose entrega/MotoJornal_Beta_0.2.apk
+          sha256sum entrega/MotoJornal_Beta_0.2.apk > entrega/SHA256.txt
+      - uses: actions/upload-artifact@v6
         with:
           name: MotoJornal-Android-Beta
           path: entrega/
