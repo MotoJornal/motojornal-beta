@@ -1,0 +1,97 @@
+name: Compilar MotoJornal Android
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-apk.yml'
+      - 'MotoJornal_Codigo_Fonte.zip'
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verificar Android SDK pre-instalado
+        shell: bash
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          if [[ -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]]; then
+            echo "$SDK/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          fi
+          if [[ ! -f "$SDK/platforms/android-35/android.jar" || ! -x "$SDK/build-tools/35.0.0/apksigner" ]]; then
+            echo '::error::Android API 35 ou Build Tools 35.0.0 ausentes na imagem do GitHub.'
+            exit 1
+          fi
+          echo "SDK confirmado: $SDK (API 35, Build Tools 35.0.0)"
+          java -version
+          node --version
+      - name: Extrair e verificar projeto
+        run: |
+          unzip -t MotoJornal_Codigo_Fonte.zip
+          unzip -q MotoJornal_Codigo_Fonte.zip
+          test -f motojornal_app/package.json
+          test -f motojornal_app/www/index.html
+          test -f motojornal_app/www/icon-512.png
+      - name: Instalar dependencias
+        working-directory: motojornal_app
+        run: |
+          npm install --no-audit --no-fund
+          npm ls @capacitor/core @capacitor/android @capacitor/cli
+      - name: Criar projeto Android
+        working-directory: motojornal_app
+        run: |
+          npx --no-install cap add android
+          npx --no-install cap sync android
+      - name: Aplicar icone MotoJornal
+        working-directory: motojornal_app
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/mj-icons"
+          "$RUNNER_TEMP/mj-icons/bin/python" -m pip install --disable-pip-version-check Pillow
+          "$RUNNER_TEMP/mj-icons/bin/python" - <<'PY'
+          from PIL import Image
+          from pathlib import Path
+          logo = Image.open('www/icon-512.png').convert('RGBA')
+          for p in Path('android/app/src/main/res').glob('mipmap-*/*.png'):
+              if p.stem not in ('ic_launcher', 'ic_launcher_round', 'ic_launcher_foreground'):
+                  continue
+              with Image.open(p) as old:
+                  w,h = old.size
+              if p.stem.endswith('_foreground'):
+                  out = Image.new('RGBA',(w,h),(255,237,0,255))
+                  s = int(min(w,h)*0.63)
+                  fg = logo.resize((s,s),Image.Resampling.LANCZOS)
+                  out.paste(fg,((w-s)//2,(h-s)//2),fg)
+              else:
+                  out = logo.resize((w,h),Image.Resampling.LANCZOS)
+              out.save(p)
+          PY
+      - name: Compilar APK de teste
+        working-directory: motojornal_app/android
+        run: bash ./gradlew assembleDebug --no-daemon --stacktrace
+      - name: Verificar assinatura e preparar entrega
+        run: |
+          mkdir -p entrega
+          cp motojornal_app/android/app/build/outputs/apk/debug/app-debug.apk entrega/MotoJornal_Beta_0.1.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose entrega/MotoJornal_Beta_0.1.apk
+          sha256sum entrega/MotoJornal_Beta_0.1.apk > entrega/SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MotoJornal-Android-Beta
+          path: entrega/
+          if-no-files-found: error
+          retention-days: 14
